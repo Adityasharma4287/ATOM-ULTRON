@@ -41,6 +41,13 @@ export class HandTracker {
   private lastSinglePinch: { x: number; y: number } | null = null;
   private lastTwoHandDist: number | null = null;
 
+  // Smoothed (exponential-moving-average) landmark positions — raw
+  // per-frame landmarks are noisy, which is what made rotation feel
+  // jerky/jumpy. Smoothing them before computing deltas fixes that.
+  private smoothSingle: { x: number; y: number } | null = null;
+  private smoothDist: number | null = null;
+  private readonly SMOOTHING = 0.35; // 0 = no smoothing, 1 = frozen
+
   constructor(video: HTMLVideoElement) {
     this.video = video;
   }
@@ -50,22 +57,41 @@ export class HandTracker {
     const vision = await FilesetResolver.forVisionTasks(
       'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
     );
-    this.landmarker = await HandLandmarker.createFromOptions(vision, {
-      baseOptions: {
-        modelAssetPath:
-          'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-        delegate: 'GPU',
-      },
-      runningMode: 'VIDEO',
-      numHands: 2,
-    });
+    // GPU delegate is faster but not supported on every device/browser —
+    // fall back to CPU rather than leaving hand tracking broken.
+    try {
+      this.landmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+          delegate: 'GPU',
+        },
+        runningMode: 'VIDEO',
+        numHands: 2,
+      });
+    } catch (err) {
+      console.warn('GPU delegate failed, falling back to CPU:', err);
+      this.landmarker = await HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+          delegate: 'CPU',
+        },
+        runningMode: 'VIDEO',
+        numHands: 2,
+      });
+    }
     this.ready = true;
   }
 
   /** Requests webcam access and starts the <video> element playing. */
   async startCamera(): Promise<void> {
+    // Smaller capture resolution = much faster per-frame inference,
+    // which is what actually caused the page to feel like it was
+    // hanging (heavy detection work competing with rendering + voice
+    // recognition on the same main thread every frame).
     this.stream = await navigator.mediaDevices.getUserMedia({
-      video: { width: 640, height: 480, facingMode: 'user' },
+      video: { width: 320, height: 240, facingMode: 'user' },
       audio: false,
     });
     this.video.srcObject = this.stream;
@@ -83,7 +109,9 @@ export class HandTracker {
 
   /**
    * Runs detection on the current video frame and returns the gesture
-   * state for this frame. Call this once per animation frame.
+   * state for this frame. Callers should throttle how often this runs
+   * (e.g. ~15-20 times per second) rather than every render frame —
+   * detection is the expensive part, not the rendering.
    */
   detect(timestampMs: number): HandGestureState {
     const empty: HandGestureState = {
@@ -94,12 +122,21 @@ export class HandTracker {
     };
     if (!this.landmarker || !this.ready || this.video.readyState < 2) return empty;
 
-    const result = this.landmarker.detectForVideo(this.video, timestampMs);
-    const hands = result.landmarks ?? [];
+    let hands: { x: number; y: number }[][] = [];
+    try {
+      const result = this.landmarker.detectForVideo(this.video, timestampMs);
+      hands = (result.landmarks ?? []) as { x: number; y: number }[][];
+    } catch (err) {
+      // A single bad frame shouldn't break tracking — skip it.
+      console.warn('Hand detection frame skipped:', err);
+      return empty;
+    }
 
     if (hands.length === 0) {
       this.lastSinglePinch = null;
       this.lastTwoHandDist = null;
+      this.smoothSingle = null;
+      this.smoothDist = null;
       this.pinchStateBySlot = [false, false];
       return { handsVisible: 0, pinchedHands: 0, rotateDelta: null, zoomDelta: null };
     }
@@ -125,7 +162,15 @@ export class HandTracker {
     // ---- Two hands pinched: zoom by spreading apart / bringing together ----
     if (pinched.length === 2) {
       const [a, b] = pinched;
-      const dist = Math.hypot(a.midX - b.midX, a.midY - b.midY);
+      const rawDist = Math.hypot(a.midX - b.midX, a.midY - b.midY);
+      // Smooth the distance itself (EMA) before diffing frame-to-frame —
+      // this is what removes the jumpy/jittery zoom feel.
+      const dist =
+        this.smoothDist === null
+          ? rawDist
+          : this.smoothDist * this.SMOOTHING + rawDist * (1 - this.SMOOTHING);
+      this.smoothDist = dist;
+
       let zoomDelta: number | null = null;
       if (this.lastTwoHandDist !== null) {
         // Spreading apart (dist growing) should zoom IN (camera closer),
@@ -134,26 +179,41 @@ export class HandTracker {
       }
       this.lastTwoHandDist = dist;
       this.lastSinglePinch = null;
+      this.smoothSingle = null;
       return { handsVisible: hands.length, pinchedHands: 2, rotateDelta: null, zoomDelta };
     }
 
     // ---- One hand pinched: spin the orb by dragging ----
     if (pinched.length === 1) {
-      const p = pinched[0];
+      const raw = pinched[0];
+      // Smooth the pinch point itself before diffing — same fix as above,
+      // applied to rotation instead of zoom.
+      const smoothed =
+        this.smoothSingle === null
+          ? { x: raw.midX, y: raw.midY }
+          : {
+              x: this.smoothSingle.x * this.SMOOTHING + raw.midX * (1 - this.SMOOTHING),
+              y: this.smoothSingle.y * this.SMOOTHING + raw.midY * (1 - this.SMOOTHING),
+            };
+      this.smoothSingle = smoothed;
+
       let rotateDelta: { x: number; y: number } | null = null;
       if (this.lastSinglePinch !== null) {
-        const dx = p.midX - this.lastSinglePinch.x;
-        const dy = p.midY - this.lastSinglePinch.y;
+        const dx = smoothed.x - this.lastSinglePinch.x;
+        const dy = smoothed.y - this.lastSinglePinch.y;
         rotateDelta = { x: dy * 4, y: dx * 4 };
       }
-      this.lastSinglePinch = { x: p.midX, y: p.midY };
+      this.lastSinglePinch = { x: smoothed.x, y: smoothed.y };
       this.lastTwoHandDist = null;
+      this.smoothDist = null;
       return { handsVisible: hands.length, pinchedHands: 1, rotateDelta, zoomDelta: null };
     }
 
     // ---- Hands visible but nothing pinched ----
     this.lastSinglePinch = null;
     this.lastTwoHandDist = null;
+    this.smoothSingle = null;
+    this.smoothDist = null;
     return { handsVisible: hands.length, pinchedHands: 0, rotateDelta: null, zoomDelta: null };
   }
 

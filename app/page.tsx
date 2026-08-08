@@ -235,13 +235,23 @@ export default function Page() {
       handTrackerRef.current = tracker;
       setHandEnabled(true);
 
-      const loop = () => {
+      // Detection is the expensive part (MediaPipe inference). Running it
+      // on every single rendered frame (60/s) was what made the whole page
+      // feel like it was hanging and made voice-recognition events feel
+      // unresponsive — both share the same JS main thread. Throttling
+      // detection to ~18 times a second fixes both while keeping the orb's
+      // own render loop (in orbScene.ts) running at full speed separately.
+      const DETECT_INTERVAL_MS = 55;
+      let lastDetectTime = 0;
+
+      const loop = (now: number) => {
         const orb = orbRef.current;
         const t = handTrackerRef.current;
-        if (orb && t) {
-          const g: HandGestureState = t.detect(performance.now());
-          setHandsVisible(g.handsVisible);
-          setPinchedHands(g.pinchedHands);
+        if (orb && t && now - lastDetectTime >= DETECT_INTERVAL_MS) {
+          lastDetectTime = now;
+          const g: HandGestureState = t.detect(now);
+          setHandsVisible((prev) => (prev === g.handsVisible ? prev : g.handsVisible));
+          setPinchedHands((prev) => (prev === g.pinchedHands ? prev : g.pinchedHands));
           if (g.rotateDelta) {
             orb.rotationVelocity.x += g.rotateDelta.x;
             orb.rotationVelocity.y += g.rotateDelta.y;
@@ -256,7 +266,7 @@ export default function Page() {
         }
         handRafRef.current = requestAnimationFrame(loop);
       };
-      loop();
+      handRafRef.current = requestAnimationFrame(loop);
     } catch (err) {
       console.error('Hand tracking unavailable:', err);
       setHandError(
