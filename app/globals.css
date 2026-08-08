@@ -121,6 +121,9 @@ body {
   letter-spacing: 2px;
   color: var(--cyan-dim);
   line-height: 1.8;
+  pointer-events: auto; /* needed: parent .hud has pointer-events:none, which
+                            would otherwise silently swallow clicks on the
+                            "Enable hand control" button inside this div */
 }
 .hand-status .dot {
   display: inline-block;
