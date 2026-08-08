@@ -131,6 +131,39 @@ export default function Page() {
   const [actionText, setActionText] = useState('');
   const [history, setHistory] = useState<{ heard: string; result: string }[]>([]);
 
+  // -------------------- Boot sequence: locked -> incoming call -> active --------------------
+  const [appState, setAppState] = useState<'locked' | 'incoming' | 'active'>('locked');
+  const CYAN = 0x4bf5ff;
+  const ALERT_COLOR = 0xff5a2b;
+
+  useEffect(() => {
+    // A short "locked" beat before the incoming call rings in, matching
+    // the reference clip's pacing.
+    const t = setTimeout(() => setAppState('incoming'), 1800);
+    return () => clearTimeout(t);
+  }, []);
+
+  const acceptCall = useCallback(() => {
+    setAppState('active');
+    const orb = orbRef.current;
+    if (orb) {
+      // Flash into an orange/red "alert" state on activation, then settle
+      // back to the normal cyan idle color after a few seconds.
+      orb.applyColor(ALERT_COLOR);
+      orb.state.pulseIntensity = 2.5;
+      setTimeout(() => {
+        orb.applyColor(CYAN);
+        orb.state.pulseIntensity = 1;
+      }, 3000);
+    }
+  }, []);
+
+  const declineCall = useCallback(() => {
+    setAppState('locked');
+    // Retry the call a couple seconds later instead of just giving up.
+    setTimeout(() => setAppState('incoming'), 2500);
+  }, []);
+
   // -------------------- Boot the Three.js scene --------------------
   useEffect(() => {
     if (!canvasRef.current) return;
@@ -498,6 +531,29 @@ export default function Page() {
       <div id="webcam-preview" style={{ display: handEnabled ? 'block' : 'none' }}>
         <video ref={videoRef} muted playsInline />
       </div>
+
+      {appState !== 'active' && (
+        <div id="lock-screen">
+          <div id="lock-text">SYSTEM LOCKED</div>
+          <div id="lock-sub">AWAITING AUTHORIZATION</div>
+        </div>
+      )}
+
+      {appState === 'incoming' && (
+        <div id="call-card">
+          <div id="call-avatar" />
+          <div id="call-name">ULTRON</div>
+          <div id="call-sub">incoming call...</div>
+          <div id="call-actions">
+            <button className="call-btn decline" onClick={declineCall} title="Decline">
+              ✕
+            </button>
+            <button className="call-btn accept" onClick={acceptCall} title="Accept">
+              ✓
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="hud">
         <div className="hud-top">
